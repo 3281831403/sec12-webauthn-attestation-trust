@@ -28,7 +28,7 @@ import re
 ERROR = "invalid attestation"
 STAGES = ("parse", "client", "statement", "anchor", "policy", "register")
 FORMATS = ("packed", "none", "tpm")
-ALGORITHMS = (-7, -257, -8)
+ALGORITHMS = (-7, -257)
 ORIGIN_PATTERN = re.compile(r"https://[a-z0-9.-]{3,253}")
 FLAG_UP = 1
 FLAG_UV = 4
@@ -38,8 +38,10 @@ B64U = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 
 def _text(value, limit):
+    if not isinstance(value, str):
+        raise ValueError(ERROR)
     try:
-        text = str(value).encode("ascii").decode("ascii")
+        text = value.encode("ascii").decode("ascii")
     except UnicodeEncodeError as exc:
         raise ValueError(ERROR) from exc
     if not 1 <= len(text) <= limit:
@@ -91,23 +93,23 @@ def parse_attestation(text):
     if fmt not in FORMATS:
         raise ValueError(ERROR)
     if fmt == "none":
-        if set(value) & {"sig"}:
+        if set(value) & {"alg", "sig", "x5c"}:
             raise ValueError(ERROR)
     else:
-        if value.get("alg") not in ALGORITHMS:
+        for field in ("alg", "sig", "x5c"):
+            if field not in value:
+                raise ValueError(ERROR)
+        if type(value["alg"]) is not int or value["alg"] not in ALGORITHMS:
             raise ValueError(ERROR)
-        signature = _unb64(_text(value.get("sig"), 200))
+        signature = _unb64(_text(value["sig"], 200))
         if len(signature) != 32:
             raise ValueError(ERROR)
-        chain = value.get("x5c")
+        chain = value["x5c"]
         if not isinstance(chain, list) or not 1 <= len(chain) <= 3:
             raise ValueError(ERROR)
         certs = []
         for item in chain:
-            raw = _unb64(_text(item, 4000))
-            if len(raw) < 32:
-                raise ValueError(ERROR)
-            certs.append(raw)
+            certs.append(_unb64(_text(item, 4000)))
         value["x5c"] = certs
     return {
         "fmt": fmt,
@@ -125,12 +127,12 @@ def decode_auth_data(raw):
         raise ValueError(ERROR)
     flags = decode_flags(raw[32])
     count = int.from_bytes(raw[33:37], "big")
-    aaguid = raw[36:52].hex()
+    aaguid = raw[37:53].hex()
     formatted = "%s-%s-%s-%s-%s" % (
         aaguid[0:8], aaguid[8:12], aaguid[12:16], aaguid[16:20], aaguid[20:32]
     )
     length = int.from_bytes(raw[53:55], "big")
-    if not 0 <= length <= 1024:
+    if not 16 <= length <= 1024:
         raise ValueError(ERROR)
     if len(raw) != 55 + length:
         raise ValueError(ERROR)
@@ -148,7 +150,7 @@ def decode_flags(byte):
     return {
         "up": bool(byte & FLAG_UP),
         "uv": bool(byte & FLAG_UV),
-        "at": bool(byte & 32),
+        "at": bool(byte & 64),
         "ed": bool(byte & FLAG_ED),
     }
 
@@ -167,16 +169,21 @@ def check_client(client):
     if client["type"] != "webauthn.create":
         result["reason"] = "wrong_ceremony"
         return result
+    challenge = None
     try:
         challenge = _unb64(_text(client["challenge"], 200))
     except (TypeError, ValueError):
-        result["reason"] = "malformed_client"
+        result["reason"] = "malformed_challenge"
         return result
     if len(challenge) != 32:
         result["reason"] = "malformed_challenge"
         return result
-    origin = _text(client["origin"], 300)
-    if not origin.startswith("http"):
+    try:
+        origin = _text(client["origin"], 300)
+    except (TypeError, ValueError):
+        result["reason"] = "wrong_origin"
+        return result
+    if not ORIGIN_PATTERN.fullmatch(origin):
         result["reason"] = "wrong_origin"
         return result
     result["state"] = "ok"
@@ -190,11 +197,10 @@ def verify_statement(attestation, key):
         result["state"] = "ok"
         return result
     material = bytes(attestation["authenticator_data"]) + hashlib.sha256(
-        json.dumps(json.loads(bytes(attestation["client_data"])), sort_keys=True,
-                   separators=(",", ":")).encode()
+        bytes(attestation["client_data"])
     ).digest()
     expected = hmac.new(str(key).encode("utf-8"), material, hashlib.sha256).digest()
-    if not hmac.compare_digest(bytes(attestation["sig"])[:16], expected[:16]):
+    if not hmac.compare_digest(bytes(attestation["sig"]), expected):
         result["reason"] = "statement_mismatch"
         return result
     result["state"] = "ok"
@@ -231,7 +237,8 @@ def _reject(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
+    result["credential_id"] = ""
     result["record"] = {}
     return result
 
